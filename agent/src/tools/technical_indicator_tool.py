@@ -31,6 +31,35 @@ _EMA_PERIOD = 20
 _DEFAULT_LOOKBACK = 200
 _MAX_LOOKBACK = 500
 
+# Column names the loader layer may use for the close price and the bar date.
+# "index" is the fallback name a reset DatetimeIndex takes when it is unnamed.
+_CLOSE_KEYS = ("close", "Close", "CLOSE", "adj_close")
+_DATE_KEYS = ("trade_date", "date", "Date", "datetime", "index")
+
+
+def _frame_from_payload(payload: Any) -> pd.DataFrame | None:
+    """Normalize a per-symbol market-data payload into a DataFrame.
+
+    ``fetch_market_data`` returns rows, not frames: a plain list of row dicts,
+    or — when ``cap_rows`` truncates — a wrapper dict whose rows live under
+    ``data``. Raw loaders return a DataFrame instead, so that shape is accepted
+    too (its index is reset so the bar date becomes an ordinary column).
+    Returns None when the payload holds no usable rows.
+    """
+    if isinstance(payload, pd.DataFrame):
+        return payload.reset_index() if not payload.empty else None
+    rows: list[Any] | None = None
+    if isinstance(payload, list):
+        rows = payload
+    elif isinstance(payload, dict):
+        candidate = payload.get("data")
+        if isinstance(candidate, list):
+            rows = candidate
+    if not rows:
+        return None
+    frame = pd.DataFrame(rows)
+    return frame if not frame.empty else None
+
 
 def _compute_sma(close: pd.Series, period: int) -> float | None:
     """Simple moving average over the last *period* bars."""
@@ -119,8 +148,10 @@ class TechnicalIndicatorTool(BaseTool):
             "symbol": {
                 "type": "string",
                 "description": (
-                    "Trading symbol, e.g. AAPL for US stocks, "
-                    "600519.SH for A-shares, BTC-USDT for crypto."
+                    "Trading symbol with its market suffix, e.g. AAPL.US for "
+                    "US stocks, 700.HK for Hong Kong, 600519.SH for A-shares, "
+                    "BTC-USDT for crypto. A bare ticker such as AAPL is "
+                    "routed to the A-share chain and will not resolve."
                 ),
             },
             "interval": {
@@ -166,30 +197,35 @@ class TechnicalIndicatorTool(BaseTool):
                 start_date=start_date,
                 end_date=end_date,
                 interval=interval,
-                max_rows=lookback,
+                # Ask for every bar. With a row cap, cap_rows() returns an
+                # even-stride *sample*, and indicators computed over every Nth
+                # bar are silently wrong rather than merely coarse. The tail
+                # slice below is what actually applies `lookback`.
+                max_rows=0,
             )
         except Exception as exc:
             logger.debug("fetch_market_data failed for %s: %s", symbol, exc)
             return json.dumps({"ok": False, "error": f"Failed to fetch data: {exc}"})
 
-        df = data.get(symbol)
-        if df is None or df.empty:
+        frame = _frame_from_payload(data.get(symbol))
+        if frame is None:
             return json.dumps({"ok": False, "error": f"No data returned for {symbol}"})
 
-        close = df.get("close") if isinstance(df, pd.DataFrame) else None
-        if close is None:
-            # Some loaders return a dict-like structure; try common key names.
-            if hasattr(df, "to_dict"):
-                d = df.to_dict() if callable(df.to_dict) else dict(df)
-                for key in ("close", "Close", "CLOSE", "adj_close"):
-                    if key in d:
-                        close = pd.Series(d[key])
-                        break
-        if close is None:
+        close_key = next((k for k in _CLOSE_KEYS if k in frame.columns), None)
+        if close_key is None:
             return json.dumps({"ok": False, "error": "No close price column in data"})
 
-        if not isinstance(close, pd.Series):
-            close = pd.Series(close)
+        date_key = next((k for k in _DATE_KEYS if k in frame.columns), None)
+        if date_key is not None:
+            frame = frame.sort_values(date_key)
+
+        frame = frame.tail(lookback).copy()
+        frame[close_key] = pd.to_numeric(frame[close_key], errors="coerce")
+        frame = frame.dropna(subset=[close_key])
+        if frame.empty:
+            return json.dumps({"ok": False, "error": f"No usable close prices for {symbol}"})
+
+        close = frame[close_key].reset_index(drop=True)
 
         # ── Compute indicators ────────────────────────────────────────────
         indicators: dict[str, Any] = {
@@ -201,8 +237,8 @@ class TechnicalIndicatorTool(BaseTool):
             indicators[f"sma_{period}"] = _compute_sma(close, period)
         indicators[f"ema_{_EMA_PERIOD}"] = _compute_ema(close, _EMA_PERIOD)
 
-        latest_close = float(close.iloc[-1]) if len(close) > 0 else None
-        latest_date = str(close.index[-1])[:10] if hasattr(close, "index") and len(close) > 0 else None
+        latest_close = float(close.iloc[-1])
+        latest_date = str(frame[date_key].iloc[-1])[:10] if date_key is not None else None
 
         return json.dumps(
             {

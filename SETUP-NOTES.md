@@ -185,7 +185,45 @@ proxy that makes every outbound fetch fail with `CERTIFICATE_VERIFY_FAILED`, whi
 a broken server but is not. Pass the environment through explicitly. On an ordinary machine
 with no intercepting proxy this does not arise.
 
-## 8. What still needs a key
+## 8. Bug found and fixed: `technical_indicators`
+
+Exercising the tool registry against live data surfaced a real defect, since fixed in this
+branch. `technical_indicators` failed for **every** symbol with
+`AttributeError: 'dict' object has no attribute 'empty'`.
+
+Three compounding causes:
+
+1. **Wrong payload assumption.** `agent/src/tools/technical_indicator_tool.py:176` called
+   `df.empty`, but `fetch_market_data` returns `{symbol: list-of-row-dicts}` — or, when
+   `cap_rows` truncates, a wrapper dict with rows under `data`. Never a DataFrame. The
+   dict-handling fallback immediately below was unreachable, because the line above it
+   crashed first.
+2. **Silent stride sampling.** The call passed `max_rows=lookback`, so `cap_rows` returned an
+   *even-stride sample* rather than the most recent bars. Indicators over every Nth bar are
+   wrong, not merely coarse — and SMA 200 would have silently gone null. Now fetches all bars
+   and slices the tail, which is what `lookback` was always meant to mean.
+3. **Misleading schema.** The parameter description advertised bare `AAPL`, but
+   `detect_source("AAPL")` routes to `tushare` (A-shares). Only suffixed symbols resolve.
+
+**Why it shipped green:** every integration test mocked `fetch_market_data` as returning
+`{"AAPL": DataFrame}` — a shape the real function never produces. The tests encoded the same
+false assumption as the code, so they passed while the tool was broken end to end. The tests
+now assert the real contract, plus the truncated-wrapper and tail-slice cases.
+
+Verified against live data across all three markets after the fix:
+
+| Symbol | Latest close | RSI 14 | SMA 20 | SMA 200 |
+|---|---:|---:|---:|---:|
+| AAPL.US | 308.91 | 45.08 | 324.37 | 277.96 |
+| BTC-USDT | 63111.9 | 42.20 | 64470.14 | 71223.30 |
+| 600519.SH | 1350.6 | 76.77 | 1267.19 | 1353.18 |
+
+Suite after the change: **7005 passed, 20 skipped** (was 6992). `ruff` clean, grep gates pass.
+`black` reports the file as unformatted, but that predates this change — 58 of 71 files under
+`agent/src/tools/` fail `black` and CI does not run it, so reformatting was deliberately
+skipped to avoid diff noise.
+
+## 9. What still needs a key
 
 Only the LLM-driven surfaces: `vibe-trading` (TUI chat), `vibe-trading run -p "..."`,
 `run_swarm`, and the Web UI chat page. Copy `agent/.env.example` → `agent/.env` and set
@@ -196,7 +234,7 @@ Per the README, tool-calling reliability drives quality here — avoid `*-nano` 
 `*-flash-lite` / distilled variants, which tend to answer from memory instead of loading
 skills and running backtests.
 
-## 9. Reproducing
+## 10. Reproducing
 
 ```bash
 python -m venv .venv && source .venv/bin/activate

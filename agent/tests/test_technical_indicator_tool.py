@@ -12,6 +12,7 @@ from src.tools.technical_indicator_tool import (
     _compute_macd,
     _compute_rsi,
     _compute_sma,
+    _frame_from_payload,
 )
 
 
@@ -120,53 +121,111 @@ class TestTechnicalIndicatorTool:
         assert "ok" in result
 
 
-class TestTechnicalIndicatorToolIntegration:
-    """End-to-end tests with mocked fetch_market_data."""
+def _records(n: int = 250, start: float = 100.0, key: str = "close",
+             first_date: str = "2024-01-01") -> list[dict]:
+    """Build rows in the shape ``fetch_market_data`` actually returns.
 
-    @pytest.fixture
-    def sample_close(self):
-        """250-bar uptrend series, enough for all indicators including SMA 200."""
-        return pd.Series(
-            [float(100 + i) for i in range(250)],
-            index=pd.date_range("2024-01-01", periods=250, freq="B"),
-            name="close",
+    That function calls ``df.reset_index().to_dict(orient="records")``, so each
+    per-symbol payload is a list of JSON-safe row dicts — never a DataFrame.
+    """
+    dates = pd.date_range(first_date, periods=n, freq="B")
+    return [
+        {"trade_date": d.isoformat(), key: start + i, "open": (start + i) * 0.99}
+        for i, d in enumerate(dates)
+    ]
+
+
+class TestFrameFromPayload:
+    """The payload contract that the tool must not assume is a DataFrame."""
+
+    def test_plain_record_list(self):
+        frame = _frame_from_payload(_records(5))
+        assert frame is not None and len(frame) == 5
+        assert "close" in frame.columns
+
+    def test_truncated_wrapper_dict(self):
+        """cap_rows() wraps a stride sample under a 'data' key."""
+        payload = {"rows": 500, "returned": 3, "truncated": True,
+                   "data": _records(3)}
+        frame = _frame_from_payload(payload)
+        assert frame is not None and len(frame) == 3
+
+    def test_dataframe_is_accepted_and_index_reset(self):
+        """Raw loaders return frames; the bar date must survive as a column."""
+        df = pd.DataFrame(
+            {"close": [1.0, 2.0, 3.0]},
+            index=pd.date_range("2024-01-01", periods=3, freq="B"),
         )
+        frame = _frame_from_payload(df)
+        assert frame is not None
+        assert any(k in frame.columns for k in ("index", "trade_date"))
 
-    @pytest.fixture
-    def sample_df(self, sample_close):
-        return pd.DataFrame({"close": sample_close, "open": sample_close * 0.99})
+    @pytest.mark.parametrize("payload", [None, [], {}, {"data": []}, pd.DataFrame()])
+    def test_empty_payloads_return_none(self, payload):
+        assert _frame_from_payload(payload) is None
 
-    def test_execute_success(self, monkeypatch, sample_df):
-        """Full pipeline: fetch → compute → JSON output."""
-        def _mock_fetch(**kwargs):
-            return {"AAPL": sample_df}
+
+class TestTechnicalIndicatorToolIntegration:
+    """End-to-end tests against the real fetch_market_data payload shape."""
+
+    def _patch(self, monkeypatch, payload):
         monkeypatch.setattr(
             "src.tools.technical_indicator_tool.fetch_market_data",
-            _mock_fetch,
+            lambda **kw: {"AAPL.US": payload},
         )
+
+    def test_execute_success(self, monkeypatch):
+        """Full pipeline: fetch → compute → JSON output."""
+        self._patch(monkeypatch, _records(250))
         tool = TechnicalIndicatorTool()
-        result = json.loads(tool.execute(symbol="AAPL"))
+        result = json.loads(tool.execute(symbol="AAPL.US"))
         assert result["ok"] is True
-        assert result["symbol"] == "AAPL"
-        assert result["indicators"]["rsi_14"] is not None
-        assert result["indicators"]["macd"] is not None
-        assert result["indicators"]["bollinger"] is not None
-        assert result["indicators"]["sma_20"] is not None
-        assert result["indicators"]["sma_50"] is not None
-        assert result["indicators"]["sma_200"] is not None
-        assert result["indicators"]["ema_20"] is not None
+        assert result["symbol"] == "AAPL.US"
+        for key in ("rsi_14", "macd", "bollinger", "sma_20", "sma_50",
+                    "sma_200", "ema_20"):
+            assert result["indicators"][key] is not None, key
         assert result["latest_close"] == 349.0
         assert result["latest_date"] is not None
 
-    def test_execute_dataframe_with_adj_close(self, monkeypatch, sample_close):
-        """Loader returns 'adj_close' instead of 'close'."""
-        df = pd.DataFrame({"adj_close": sample_close})
-        monkeypatch.setattr(
-            "src.tools.technical_indicator_tool.fetch_market_data",
-            lambda **kw: {"AAPL": df},
-        )
+    def test_execute_truncated_payload(self, monkeypatch):
+        """A cap_rows() wrapper must be unwrapped, not treated as a frame."""
+        self._patch(monkeypatch, {"rows": 900, "returned": 250, "truncated": True,
+                                  "data": _records(250)})
         tool = TechnicalIndicatorTool()
-        result = json.loads(tool.execute(symbol="AAPL"))
+        result = json.loads(tool.execute(symbol="AAPL.US"))
+        assert result["ok"] is True
+        assert result["indicators"]["rsi_14"] is not None
+
+    def test_lookback_takes_most_recent_bars(self, monkeypatch):
+        """lookback slices the tail; it must not sample every Nth bar."""
+        self._patch(monkeypatch, _records(250))
+        tool = TechnicalIndicatorTool()
+        result = json.loads(tool.execute(symbol="AAPL.US", lookback=50))
+        # Last bar of a 250-row 100..349 ramp is 349 regardless of lookback.
+        assert result["latest_close"] == 349.0
+        # SMA 20 over the final 20 bars: mean(330..349) = 339.5
+        assert result["indicators"]["sma_20"] == pytest.approx(339.5)
+        # 50 bars is not enough for SMA 200.
+        assert result["indicators"]["sma_200"] is None
+
+    def test_execute_dataframe_payload(self, monkeypatch):
+        """Raw-loader DataFrames still work (secondary, non-pipeline shape)."""
+        close = pd.Series(
+            [float(100 + i) for i in range(250)],
+            index=pd.date_range("2024-01-01", periods=250, freq="B"),
+        )
+        self._patch(monkeypatch, pd.DataFrame({"close": close}))
+        tool = TechnicalIndicatorTool()
+        result = json.loads(tool.execute(symbol="AAPL.US"))
+        assert result["ok"] is True
+        assert result["indicators"]["rsi_14"] is not None
+        assert result["latest_date"] is not None
+
+    def test_execute_adj_close(self, monkeypatch):
+        """Loader returns 'adj_close' instead of 'close'."""
+        self._patch(monkeypatch, _records(250, key="adj_close"))
+        tool = TechnicalIndicatorTool()
+        result = json.loads(tool.execute(symbol="AAPL.US"))
         assert result["ok"] is True
         assert result["indicators"]["rsi_14"] is not None
 
@@ -177,46 +236,53 @@ class TestTechnicalIndicatorToolIntegration:
             lambda **kw: (_ for _ in ()).throw(RuntimeError("network down")),
         )
         tool = TechnicalIndicatorTool()
-        result = json.loads(tool.execute(symbol="AAPL"))
+        result = json.loads(tool.execute(symbol="AAPL.US"))
         assert result["ok"] is False
         assert "network down" in result["error"]
 
-    def test_execute_empty_data(self, monkeypatch):
-        """Loader returns empty → error."""
+    def test_execute_unresolved_symbol(self, monkeypatch):
+        """fetch_market_data reports misses under _unresolved, not as a frame."""
         monkeypatch.setattr(
             "src.tools.technical_indicator_tool.fetch_market_data",
-            lambda **kw: {"AAPL": pd.DataFrame()},
+            lambda **kw: {"_unresolved": ["AAPL.US"]},
         )
         tool = TechnicalIndicatorTool()
-        result = json.loads(tool.execute(symbol="AAPL"))
+        result = json.loads(tool.execute(symbol="AAPL.US"))
+        assert result["ok"] is False
+        assert "No data" in result["error"]
+
+    def test_execute_empty_data(self, monkeypatch):
+        """Loader returns empty → error."""
+        self._patch(monkeypatch, [])
+        tool = TechnicalIndicatorTool()
+        result = json.loads(tool.execute(symbol="AAPL.US"))
         assert result["ok"] is False
         assert "No data" in result["error"]
 
     def test_execute_no_close_column(self, monkeypatch):
-        """DataFrame without close column → error."""
-        monkeypatch.setattr(
-            "src.tools.technical_indicator_tool.fetch_market_data",
-            lambda **kw: {"AAPL": pd.DataFrame({"high": [1.0], "low": [0.5]})},
-        )
+        """Rows without a close column → error."""
+        self._patch(monkeypatch, [{"high": 1.0, "low": 0.5}])
         tool = TechnicalIndicatorTool()
-        result = json.loads(tool.execute(symbol="AAPL"))
+        result = json.loads(tool.execute(symbol="AAPL.US"))
+        assert result["ok"] is False
+        assert "close" in result["error"].lower()
+
+    def test_execute_non_numeric_close_rejected(self, monkeypatch):
+        """Unparseable prices must not reach the indicator math."""
+        self._patch(monkeypatch, [{"trade_date": "2024-01-01", "close": "n/a"}])
+        tool = TechnicalIndicatorTool()
+        result = json.loads(tool.execute(symbol="AAPL.US"))
         assert result["ok"] is False
         assert "close" in result["error"].lower()
 
     def test_execute_short_data_returns_nulls(self, monkeypatch):
         """Too few bars → indicators return null, but not error."""
-        short_close = pd.Series([float(100 + i) for i in range(10)],
-                                index=pd.date_range("2026-06-01", periods=10, freq="B"))
-        monkeypatch.setattr(
-            "src.tools.technical_indicator_tool.fetch_market_data",
-            lambda **kw: {"AAPL": pd.DataFrame({"close": short_close})},
-        )
+        self._patch(monkeypatch, _records(10, first_date="2026-06-01"))
         tool = TechnicalIndicatorTool()
-        result = json.loads(tool.execute(symbol="AAPL", lookback=10))
+        result = json.loads(tool.execute(symbol="AAPL.US", lookback=10))
         assert result["ok"] is True
-        # With 10 bars: RSI needs 15, MACD needs 35, BB needs 20 → all null
+        # With 10 bars: RSI needs 15, MACD needs 35, BB and SMA 20 need 20.
         assert result["indicators"]["rsi_14"] is None
         assert result["indicators"]["macd"] is None
         assert result["indicators"]["bollinger"] is None
-        # But SMA 20 should be null, SMA 50/200 null — only EMA 20 needs 20 bars, null too
         assert result["indicators"]["sma_20"] is None
